@@ -58,9 +58,31 @@ Add MU Net IDs and assign each a permissions level:
 
 ### Site Visibility
 
+Restricts who can see the site's front end, like 10up's Restricted Site Access:
+
 - **Public** - Site accessible to all visitors
-- **Admins** - Only users listed in Auth Users
-- **Extras** - Admins plus additional view-only users
+- **Admins** - Only users with a role on this site (such as users listed in Auth Users)
+- **Extras** - Admins plus the View Users listed below, who can see the front end but get no role and no dashboard
+
+Super admins on a multisite network, and administrators on a single site, always have access. On a restricted site, visitors who can't see it are sent to `wp-login.php`, which goes to CAS and then back to the page they asked for. REST API requests from them get a `401`. Uploads served directly by the file host are not restricted.
+
+To keep an endpoint public on a restricted site, such as a webhook:
+
+```php
+add_filter( 'mu_auth_restricted_request_allowed', function( $allowed, $wp ) {
+    return $allowed || 'my-webhook' === $wp->request;
+}, 10, 2 );
+```
+
+To restrict a site from code, such as a staging environment, return `'admins'` or `'extras'` from the `mu_auth_site_visibility` filter.
+
+#### Restricting a whole network
+
+On multisite, a super admin can check **Restrict every site in this network** under **Network Admin > Settings > MU Auth**. Sites set to Public are then treated as Admins; sites set to Extras keep their View Users.
+
+#### Page cache
+
+On WordPress VIP, changing a site's Site Visibility purges that site's page cache, so pages cached while it was public stop being served. The network setting can't purge every site at once: pages cached before it was turned on stay visible for up to 30 minutes unless you purge each site's cache (**VIP > Purge Cache**). After a site is made public again, VIP may keep serving the cached login redirect for up to a minute.
 
 ### Super Users
 

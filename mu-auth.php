@@ -5,7 +5,7 @@
  * Description:     Marshall University SSO authentication for WordPress
  * Author:          Christopher McComas
  * Author URI:      https://www.marshall.edu
- * Version:         1.1.9
+ * Version:         1.2.0
  *
  * @package         MU_Auth
  */
@@ -158,6 +158,15 @@ function mu_auth_login_user() {
 		}
 	}
 
+	// View users of a restricted site can log in to see it, but get no role on it.
+	$is_view_user = ! $site_access_allowed
+		&& 'extras' === mu_auth_get_site_visibility()
+		&& mu_auth_is_view_user( $auth_data['user'] );
+
+	if ( $is_view_user ) {
+		$site_access_allowed = true;
+	}
+
 	// Redirect invalid user to homepage.
 	if ( ! $site_access_allowed ) {
 		wp_safe_redirect( MUCASAUTH_LOGOUT_REDIRECT_URL . '/?error_code=1' );
@@ -166,7 +175,7 @@ function mu_auth_login_user() {
 
 	// If no WordPress user is found, create a new WordPress user.
 	if ( ! $user ) {
-		$role = mu_auth_get_role_for_user( $selected_user, $is_super_user );
+		$role = $is_view_user ? '' : mu_auth_get_role_for_user( $selected_user, $is_super_user );
 		$user = mu_auth_create_user(
 			$auth_data['user'],
 			$auth_data['attributes'][ MUCASAUTH_CAS_ATTRIBUTE_FIRSTNAME ],
@@ -182,11 +191,19 @@ function mu_auth_login_user() {
 		}
 	}
 
-	// Add WordPress user to blog/site if needed.
-	if ( ! is_user_member_of_blog( $user->ID, get_current_blog_id() ) && ! is_super_admin( $user->ID ) ) {
+	// Give the user a role on this blog/site if needed. Checks roles rather than
+	// membership so a former view user, who has no role here, gets one too.
+	if ( ! $is_view_user && empty( $user->roles ) && ! is_super_admin( $user->ID ) ) {
 		$role = mu_auth_get_role_for_user( $selected_user, $is_super_user );
-		add_user_to_blog( get_current_blog_id(), $user->ID, $role );
+		if ( is_multisite() ) {
+			add_user_to_blog( get_current_blog_id(), $user->ID, $role );
+		} else {
+			$user->set_role( $role );
+		}
 	}
+
+	// Return to the page that sent the user to log in, such as a restricted page.
+	$redirect_to = isset( $_GET['redirect_to'] ) ? wp_validate_redirect( sanitize_url( wp_unslash( $_GET['redirect_to'] ) ), '' ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 
 	// Login WordPress user if needed.
 	if ( ! is_user_logged_in() ) {
@@ -195,8 +212,17 @@ function mu_auth_login_user() {
 		wp_set_current_user( $user->ID );
 		wp_set_auth_cookie( $user->ID );
 
-		// Redirect to dashboard for blog/site.
-		$redirect_to = get_dashboard_url();
+		// Redirect to dashboard for blog/site, or the front end for view users.
+		if ( ! $redirect_to ) {
+			$redirect_to = $is_view_user ? home_url( '/' ) : get_dashboard_url();
+		}
+
+		wp_safe_redirect( $redirect_to );
+		exit;
+	}
+
+	// A logged-in user who was just added to this site goes back to the page they asked for.
+	if ( $redirect_to ) {
 		wp_safe_redirect( $redirect_to );
 		exit;
 	}
@@ -512,6 +538,210 @@ add_action(
 		}
 	}
 );
+
+/**
+ * Get who can see this site's front end: 'public', 'admins', or 'extras'.
+ *
+ * Uses the site's Site Visibility setting. When the network-wide restriction is
+ * on, a public site is treated as 'admins'.
+ *
+ * @return string
+ */
+function mu_auth_get_site_visibility() {
+	$visibility = get_field( 'site_visibility', 'option' );
+
+	if ( ! in_array( $visibility, array( 'admins', 'extras' ), true ) ) {
+		$visibility = 'public';
+	}
+
+	if ( 'public' === $visibility && is_multisite() && get_site_option( 'mu_auth_network_restricted' ) ) {
+		$visibility = 'admins';
+	}
+
+	/**
+	 * Filters who can see this site's front end.
+	 *
+	 * Return 'admins' or 'extras' to restrict a site from code, such as on a
+	 * staging environment.
+	 *
+	 * @param string $visibility 'public', 'admins', or 'extras'.
+	 */
+	return apply_filters( 'mu_auth_site_visibility', $visibility );
+}
+
+/**
+ * Check whether a MU Net ID is in this site's View Users list.
+ *
+ * @param string $username The MU Net ID.
+ * @return bool
+ */
+function mu_auth_is_view_user( $username ) {
+	$view_users = get_field( 'view_users', 'option' );
+
+	if ( ! is_array( $view_users ) ) {
+		return false;
+	}
+
+	foreach ( $view_users as $view_user ) {
+		if ( (string) $username === trim( $view_user['munet'] ?? '' ) ) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/**
+ * Check whether a user can see this site's front end while it is restricted.
+ *
+ * Super admins (administrators on a single site) and users with any role on this
+ * site always can. View users can when the site allows extras.
+ *
+ * @param WP_User $user The user.
+ * @return bool
+ */
+function mu_auth_user_can_view_site( $user ) {
+	if ( ! $user->exists() ) {
+		return false;
+	}
+
+	if ( is_super_admin( $user->ID ) || ! empty( $user->roles ) ) {
+		return true;
+	}
+
+	return 'extras' === mu_auth_get_site_visibility() && mu_auth_is_view_user( $user->user_login );
+}
+
+/**
+ * Send visitors who cannot see a restricted site to log in.
+ *
+ * Runs on parse_request, so it covers every front-end request, including feeds
+ * and sitemaps, but not wp-admin, wp-login.php, admin-ajax.php, or cron.
+ * mu_auth_check_login() then sends the login to CAS, which returns the visitor
+ * to this page. REST API requests are handled by mu_auth_restrict_rest_access().
+ *
+ * @param WP $wp The WordPress request.
+ * @return void
+ */
+function mu_auth_restrict_site_access( $wp ) {
+	if ( ! empty( $wp->query_vars['rest_route'] ) || 'public' === mu_auth_get_site_visibility() ) {
+		return;
+	}
+
+	if ( mu_auth_user_can_view_site( wp_get_current_user() ) ) {
+		return;
+	}
+
+	/**
+	 * Filters whether a front-end request skips the site restriction.
+	 *
+	 * Return true for endpoints that must stay public, such as webhooks.
+	 *
+	 * @param bool $allowed Whether to let the request through.
+	 * @param WP   $wp      The WordPress request.
+	 */
+	if ( apply_filters( 'mu_auth_restricted_request_allowed', false, $wp ) ) {
+		return;
+	}
+
+	$current_url = set_url_scheme( 'http://' . sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) . sanitize_url( wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' ) ) ); // phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.UserControlledHeaders
+
+	// VIP caches 302s for a minute whatever the headers say; this keeps other
+	// caches and browsers from storing the redirect.
+	nocache_headers();
+	wp_safe_redirect( wp_login_url( $current_url ) );
+	exit;
+}
+add_action( 'parse_request', 'mu_auth_restrict_site_access', 1 );
+
+/**
+ * Reject REST API requests from users who cannot see a restricted site.
+ *
+ * Runs on rest_authentication_errors, after application passwords and other
+ * REST authentication have set the current user.
+ *
+ * @param WP_Error|null|true $result The authentication result so far.
+ * @return WP_Error|null|true
+ */
+function mu_auth_restrict_rest_access( $result ) {
+	if ( is_wp_error( $result ) || 'public' === mu_auth_get_site_visibility() || mu_auth_user_can_view_site( wp_get_current_user() ) ) {
+		return $result;
+	}
+
+	return new WP_Error(
+		'mu_auth_site_restricted',
+		__( 'This site is restricted to signed-in users.', 'mu-auth' ),
+		array( 'status' => rest_authorization_required_code() )
+	);
+}
+add_filter( 'rest_authentication_errors', 'mu_auth_restrict_rest_access', 99 );
+
+/**
+ * Purge this site's VIP page cache when its Site Visibility changes.
+ *
+ * Without this, pages cached while the site was public stay visible to
+ * anonymous visitors for up to 30 minutes after it is restricted.
+ *
+ * @return void
+ */
+function mu_auth_purge_page_cache() {
+	if ( function_exists( 'wpvip_purge_edge_cache_for_site' ) ) {
+		wpvip_purge_edge_cache_for_site();
+	}
+}
+add_action( 'add_option_options_site_visibility', 'mu_auth_purge_page_cache' );
+add_action( 'update_option_options_site_visibility', 'mu_auth_purge_page_cache' );
+
+/**
+ * Note the network-wide restriction on the Site Visibility field.
+ *
+ * @param array $field The ACF field.
+ * @return array
+ */
+function mu_auth_note_network_restriction( $field ) {
+	if ( is_multisite() && get_site_option( 'mu_auth_network_restricted' ) ) {
+		$field['instructions'] .= ' ' . __( 'This network restricts every site, so "publicly available" acts like "Only Registered Admins".', 'mu-auth' );
+	}
+
+	return $field;
+}
+add_filter( 'acf/load_field/key=field_6663228344646', 'mu_auth_note_network_restriction' );
+
+/**
+ * Render the network-wide restriction setting on Network Admin > Settings.
+ *
+ * @return void
+ */
+function mu_auth_render_network_settings() {
+	?>
+	<h2><?php esc_html_e( 'MU Auth', 'mu-auth' ); ?></h2>
+	<table class="form-table" role="presentation">
+		<tr>
+			<th scope="row"><?php esc_html_e( 'Restricted site access', 'mu-auth' ); ?></th>
+			<td>
+				<label>
+					<input type="checkbox" name="mu_auth_network_restricted" value="1" <?php checked( (bool) get_site_option( 'mu_auth_network_restricted' ) ); ?> />
+					<?php esc_html_e( 'Restrict every site in this network to its admins and super admins', 'mu-auth' ); ?>
+				</label>
+				<p class="description"><?php esc_html_e( 'Sites set to also allow View Users keep them. Pages cached while a site was public can stay visible for up to 30 minutes; purge each site\'s page cache to hide them sooner.', 'mu-auth' ); ?></p>
+			</td>
+		</tr>
+	</table>
+	<?php
+}
+add_action( 'wpmu_options', 'mu_auth_render_network_settings' );
+
+/**
+ * Save the network-wide restriction setting.
+ *
+ * Core checks the siteoptions nonce and manage_network_options before this runs.
+ *
+ * @return void
+ */
+function mu_auth_save_network_settings() {
+	update_site_option( 'mu_auth_network_restricted', empty( $_POST['mu_auth_network_restricted'] ) ? 0 : 1 ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+}
+add_action( 'update_wpmu_options', 'mu_auth_save_network_settings' );
 
 /**
  * Add a role using the WordPress VIP helper when available.

@@ -33,7 +33,11 @@ The plugin consists of three PHP files:
 1. `mu_auth_check_login()` fires on WordPress `init` hook — hooked on `plugins_loaded` only when `mu_auth_is_enabled()` returns true, i.e. `mu_auth_is_vip_hosted()` is true (`marshall_is_hosted()`, or `VIP_GO_APP_ENVIRONMENT` defined and not `local`), `$_ENV['PANTHEON_ENVIRONMENT']` is set (Pantheon), or `MU_AUTH_ENABLE=true`. Overridable via the `mu_auth_enabled` filter.
 2. If the user is not authenticated and on a login/admin page, redirects to CAS login.
 3. CAS redirects back with a `ticket` query parameter; `mu_auth_validate_cas_ticket()` calls `/cas/p3/serviceValidate`, parses the XML response.
-4. `mu_auth_login_user()` looks up or creates the WordPress user, checks them against the `auth_users` ACF field, assigns the appropriate role, sets auth cookies, and redirects.
+4. `mu_auth_login_user()` looks up or creates the WordPress user, checks them against the `auth_users` ACF field (or `view_users` when the site allows extras), assigns the appropriate role, sets auth cookies, and redirects to `redirect_to` or the dashboard.
+
+### Restricted Site Access
+
+`mu_auth_get_site_visibility()` returns the site's `site_visibility` (`public`/`admins`/`extras`), upgraded from `public` to `admins` when the `mu_auth_network_restricted` site option (Network Admin > Settings) is on. On a restricted site, `mu_auth_restrict_site_access()` (`parse_request`) sends visitors who fail `mu_auth_user_can_view_site()` to `wp_login_url()`, and `mu_auth_restrict_rest_access()` (`rest_authentication_errors`) returns a 401. These hooks are registered whether or not CAS is enabled. Changing `site_visibility` purges the VIP page cache for the site.
 
 ### Custom Roles
 

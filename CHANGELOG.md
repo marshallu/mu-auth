@@ -4,6 +4,22 @@
 
 ---
 
+## [1.2.0] - 2026-11-17
+
+### Added
+
+- **Restricted site access.** The Site Visibility setting now restricts the front end, like 10up's Restricted Site Access. Visitors who can't see the site go to CAS and come back to the page they asked for, and REST API requests from them get a `401`. Super admins (administrators on a single site) and users with a role on the site always have access, and View Users can log in when the site allows extras.
+- **Network-wide restriction.** Super admins can restrict every site in a network under Network Admin > Settings.
+- Changing Site Visibility purges the site's VIP page cache.
+- `mu_auth_site_visibility` and `mu_auth_restricted_request_allowed` filters.
+
+### Changed
+
+- CAS login now returns users to the `redirect_to` page when one is given, instead of always to the dashboard.
+- Users in Auth Users who are members of a site but have no role on it, such as former View Users, now get their role when they log in.
+
+---
+
 ## [1.1.9] - 2026-11-10
 
 ### Fixed
