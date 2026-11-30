@@ -5,7 +5,7 @@
  * Description:     Marshall University SSO authentication for WordPress
  * Author:          Christopher McComas
  * Author URI:      https://www.marshall.edu
- * Version:         1.2.0
+ * Version:         1.2.1
  *
  * @package         MU_Auth
  */
@@ -23,7 +23,7 @@ const MUCASAUTH_CAS_ATTRIBUTE_EMAIL     = 'email';
  * Allow redirects to the CAS host and the logout redirect host.
  *
  * Without the logout host, wp_safe_redirect() falls back to admin_url() on any
- * other domain, which sends logged-out and unauthorized users back through CAS.
+ * other domain, which sends logged-out users back through CAS.
  *
  * @param string[] $hosts Allowed redirect hosts.
  * @return string[]
@@ -167,10 +167,8 @@ function mu_auth_login_user() {
 		$site_access_allowed = true;
 	}
 
-	// Redirect invalid user to homepage.
 	if ( ! $site_access_allowed ) {
-		wp_safe_redirect( MUCASAUTH_LOGOUT_REDIRECT_URL . '/?error_code=1' );
-		exit;
+		mu_auth_deny_access( $auth_data['user'], 'not_authorized' );
 	}
 
 	// If no WordPress user is found, create a new WordPress user.
@@ -186,8 +184,7 @@ function mu_auth_login_user() {
 
 		// Check for valid created WordPress user.
 		if ( ! $user ) {
-			wp_safe_redirect( MUCASAUTH_LOGOUT_REDIRECT_URL . '/?error_code=2' );
-			exit;
+			mu_auth_deny_access( $auth_data['user'], 'user_creation_failed' );
 		}
 	}
 
@@ -226,6 +223,47 @@ function mu_auth_login_user() {
 		wp_safe_redirect( $redirect_to );
 		exit;
 	}
+}
+
+/**
+ * Show an access denied page to a user CAS signed in but this site refused.
+ *
+ * Stays on the site with a 403 so the user sees which account was refused and
+ * how to sign in to CAS with a different account.
+ *
+ * @param string $netid  The NetID CAS signed in.
+ * @param string $reason 'not_authorized' or 'user_creation_failed'.
+ * @return never
+ */
+function mu_auth_deny_access( $netid, $reason ) {
+	$site_name   = get_bloginfo( 'name' );
+	$redirect_to = isset( $_GET['redirect_to'] ) ? wp_validate_redirect( sanitize_url( wp_unslash( $_GET['redirect_to'] ) ), '' ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+	$switch_url  = MUCASAUTH_CAS_HOST . MUCASAUTH_CAS_PATH . '/logout?service=' . rawurlencode( wp_login_url( $redirect_to ) );
+
+	if ( 'user_creation_failed' === $reason ) {
+		/* translators: 1: NetID, 2: site name. */
+		$problem = __( 'You signed in as <strong>%1$s</strong>, but we couldn\'t set up your account on <strong>%2$s</strong>. This is a problem on our end, not with your account.', 'mu-auth' );
+	} else {
+		/* translators: 1: NetID, 2: site name. */
+		$problem = __( 'You signed in as <strong>%1$s</strong>, but that account doesn\'t have access to <strong>%2$s</strong>.', 'mu-auth' );
+	}
+
+	$message  = '<h1>' . esc_html__( 'Access denied', 'mu-auth' ) . '</h1>';
+	$message .= '<p>' . sprintf( wp_kses( $problem, array( 'strong' => array() ) ), esc_html( $netid ), esc_html( $site_name ) ) . '</p>';
+
+	if ( 'user_creation_failed' === $reason ) {
+		$message .= '<p>' . esc_html__( 'Please try again later. If this keeps happening, contact the person who manages this site.', 'mu-auth' ) . '</p>';
+	} else {
+		$message .= '<p>' . esc_html__( 'If you need access, contact the person who manages this site.', 'mu-auth' ) . '</p>';
+	}
+
+	$message .= '<p><a class="button" href="' . esc_url( $switch_url ) . '">' . esc_html__( 'Sign in with a different account', 'mu-auth' ) . '</a></p>';
+
+	wp_die(
+		$message, // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped above.
+		esc_html__( 'Access denied', 'mu-auth' ),
+		array( 'response' => 403 )
+	);
 }
 
 /**

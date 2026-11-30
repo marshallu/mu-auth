@@ -4,6 +4,14 @@
 
 ---
 
+## [1.2.1] - 2026-11-30
+
+### Changed
+
+- **Access denied page.** Users CAS signs in but the site refuses now get a `403` page on the site itself instead of a redirect to `www.marshall.edu/?error_code=1` (or `2` when account creation fails). The page shows the NetID they signed in as and a button to sign in to CAS with a different account.
+
+---
+
 ## [1.2.0] - 2026-11-17
 
 ### Added
