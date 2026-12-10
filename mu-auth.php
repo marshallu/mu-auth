@@ -5,7 +5,7 @@
  * Description:     Marshall University SSO authentication for WordPress
  * Author:          Christopher McComas
  * Author URI:      https://www.marshall.edu
- * Version:         1.2.1
+ * Version:         1.2.2
  *
  * @package         MU_Auth
  */
@@ -146,15 +146,11 @@ function mu_auth_login_user() {
 
 	$selected_user = array();
 
-	// Check if user is in the auth_users ACF field/option.
-	$site_users = get_field( 'auth_users', 'option' );
-
-	if ( $site_users && is_array( $site_users ) ) {
-		foreach ( $site_users as $site_user ) {
-			if ( $auth_data['user'] == trim( $site_user['munet'] ?? '' ) ) { // phpcs:ignore
-				$site_access_allowed = true;
-				$selected_user = $site_user; // phpcs:ignore
-			}
+	// Check if user is in the auth_users option.
+	foreach ( mu_auth_get_option_rows( 'auth_users', array( 'munet', 'permissions_level' ) ) as $site_user ) {
+		if ( $auth_data['user'] == trim( $site_user['munet'] ) ) { // phpcs:ignore
+			$site_access_allowed = true;
+			$selected_user = $site_user; // phpcs:ignore
 		}
 	}
 
@@ -578,6 +574,34 @@ add_action(
 );
 
 /**
+ * Read an ACF repeater from the options page without ACF.
+ *
+ * ACF stores a repeater named $name as `options_{$name}` (the row count) and
+ * each sub-field as `options_{$name}_{$row}_{$sub_field}`. Reading those
+ * options directly keeps access control working when ACF is not loaded.
+ *
+ * @param string   $name       The repeater's field name.
+ * @param string[] $sub_fields The sub-field names to read for each row.
+ * @return array<int, array<string, string>>
+ */
+function mu_auth_get_option_rows( $name, $sub_fields ) {
+	$rows  = array();
+	$count = (int) get_option( "options_{$name}", 0 );
+
+	for ( $i = 0; $i < $count; $i++ ) {
+		$row = array();
+
+		foreach ( $sub_fields as $sub_field ) {
+			$row[ $sub_field ] = (string) get_option( "options_{$name}_{$i}_{$sub_field}", '' );
+		}
+
+		$rows[] = $row;
+	}
+
+	return $rows;
+}
+
+/**
  * Get who can see this site's front end: 'public', 'admins', or 'extras'.
  *
  * Uses the site's Site Visibility setting. When the network-wide restriction is
@@ -586,7 +610,7 @@ add_action(
  * @return string
  */
 function mu_auth_get_site_visibility() {
-	$visibility = get_field( 'site_visibility', 'option' );
+	$visibility = get_option( 'options_site_visibility' );
 
 	if ( ! in_array( $visibility, array( 'admins', 'extras' ), true ) ) {
 		$visibility = 'public';
@@ -614,14 +638,8 @@ function mu_auth_get_site_visibility() {
  * @return bool
  */
 function mu_auth_is_view_user( $username ) {
-	$view_users = get_field( 'view_users', 'option' );
-
-	if ( ! is_array( $view_users ) ) {
-		return false;
-	}
-
-	foreach ( $view_users as $view_user ) {
-		if ( (string) $username === trim( $view_user['munet'] ?? '' ) ) {
+	foreach ( mu_auth_get_option_rows( 'view_users', array( 'munet' ) ) as $view_user ) {
+		if ( (string) $username === trim( $view_user['munet'] ) ) {
 			return true;
 		}
 	}

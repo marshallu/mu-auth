@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 WordPress MU (must-use) plugin for Marshall University that provides Single Sign-On (SSO) authentication via CAS (Central Authentication Service) at `https://auth.marshall.edu`. Manages user access control configured via ACF fields and supports WordPress multisite environments.
 
-**Requires:** WordPress, ACF Pro, and optionally Gravity Forms (for the `gravity_forms_viewer` role).
+**Requires:** WordPress, ACF Pro (only to edit the settings page), and optionally Gravity Forms (for the `gravity_forms_viewer` role).
 
 ## Commands
 
@@ -33,7 +33,7 @@ The plugin consists of three PHP files:
 1. `mu_auth_check_login()` fires on WordPress `init` hook — hooked on `plugins_loaded` only when `mu_auth_is_enabled()` returns true, i.e. `mu_auth_is_vip_hosted()` is true (`marshall_is_hosted()`, or `VIP_GO_APP_ENVIRONMENT` defined and not `local`), `$_ENV['PANTHEON_ENVIRONMENT']` is set (Pantheon), or `MU_AUTH_ENABLE=true`. Overridable via the `mu_auth_enabled` filter.
 2. If the user is not authenticated and on a login/admin page, redirects to CAS login.
 3. CAS redirects back with a `ticket` query parameter; `mu_auth_validate_cas_ticket()` calls `/cas/p3/serviceValidate`, parses the XML response.
-4. `mu_auth_login_user()` looks up or creates the WordPress user, checks them against the `auth_users` ACF field (or `view_users` when the site allows extras), assigns the appropriate role, sets auth cookies, and redirects to `redirect_to` or the dashboard. Users it refuses get `mu_auth_deny_access()`, a `403` `wp_die()` page showing their NetID and a CAS switch-account link.
+4. `mu_auth_login_user()` looks up or creates the WordPress user, checks them against the `auth_users` setting (or `view_users` when the site allows extras), assigns the appropriate role, sets auth cookies, and redirects to `redirect_to` or the dashboard. Users it refuses get `mu_auth_deny_access()`, a `403` `wp_die()` page showing their NetID and a CAS switch-account link.
 
 ### Restricted Site Access
 
@@ -48,6 +48,8 @@ The plugin consists of three PHP files:
 ### ACF-Driven Access Control
 
 The `auth_users` repeater on the options page drives who can log in. Each row has a `munet` (NetID) field and a `permissions_level` select that maps to WordPress roles: Administrator, Editor, `gravity_forms_viewer`, or `profiles_manager`. A hardcoded `$mu_auth_super_users` array in `mu-auth.php` bypasses this check for certain users.
+
+ACF only draws and saves the settings page. Runtime code never calls `get_field()`: it reads ACF's stored options directly (`options_site_visibility`, and repeaters through `mu_auth_get_option_rows()`, which reads `options_{name}` as the row count and `options_{name}_{i}_{sub_field}` per row), so access control keeps working when ACF isn't loaded.
 
 ### CAS Constants
 

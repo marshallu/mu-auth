@@ -4,6 +4,14 @@
 
 ---
 
+## [1.2.2] - 2026-12-10
+
+### Changed
+
+- **Access control no longer needs ACF Pro loaded.** The plugin reads Admins, Site Visibility, and View Users straight from the options ACF saves, so a missing, deactivated, or late-loading ACF no longer causes a fatal error on every page and at login. ACF Pro is still needed to edit the settings page. Saved settings are unchanged.
+
+---
+
 ## [1.2.1] - 2026-11-30
 
 ### Changed

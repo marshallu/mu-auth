@@ -5,7 +5,7 @@ A WordPress plugin that provides Single Sign-On (SSO) authentication for Marshal
 ## Requirements
 
 - WordPress
-- ACF Pro
+- ACF Pro, to edit the settings page (access control keeps working without it)
 - Gravity Forms (optional, required for the Gravity Forms Viewer role)
 
 ## Installation
@@ -43,7 +43,7 @@ add_filter( 'mu_auth_vip_support_bypass', '__return_false' );
 
 Note that this only gates the CAS login redirect. The custom roles, their admin restrictions, the settings page, and the logout redirect are always registered.
 
-Once active, configure access via the **Settings > MU Auth Settings** page in the WordPress admin. This requires ACF Pro.
+Once active, configure access via the **Settings > MU Auth Settings** page in the WordPress admin. Editing these settings requires ACF Pro; the plugin reads the saved settings without it.
 
 ### Auth Users
 
