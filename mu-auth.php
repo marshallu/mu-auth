@@ -5,7 +5,7 @@
  * Description:     Marshall University SSO authentication for WordPress
  * Author:          Christopher McComas
  * Author URI:      https://www.marshall.edu
- * Version:         1.2.2
+ * Version:         1.2.3
  *
  * @package         MU_Auth
  */
@@ -35,23 +35,27 @@ function mu_auth_allowed_redirect_hosts( $hosts ) {
 }
 add_filter( 'allowed_redirect_hosts', 'mu_auth_allowed_redirect_hosts' );
 
-if ( ! class_exists( 'ACF' ) ) {
-	return new WP_Error( 'broke', __( 'Advanced Custom Fields is required for this plugin.', 'mu-auth' ) );
-}
-
 require plugin_dir_path( __FILE__ ) . '/acf-fields.php';
 require plugin_dir_path( __FILE__ ) . '/mu-auth-admin.php';
 
 /**
- * Redirect the user to the homepage after logging out.
+ * Redirect the user after logging out.
  *
- * @return void
+ * When CAS is active for the request, send the user through CAS logout so the
+ * SSO session does not silently re-authenticate the next visitor on a shared
+ * machine. Uses logout_redirect instead of exiting inside wp_logout so other
+ * logout and audit hooks still run.
+ *
+ * @return string The logout redirect URL.
  */
 function mu_auth_logout_redirect() {
-	wp_safe_redirect( MUCASAUTH_LOGOUT_REDIRECT_URL );
-	exit;
+	if ( mu_auth_is_enabled() && ! mu_auth_is_vip_support_request() ) {
+		return MUCASAUTH_CAS_HOST . MUCASAUTH_CAS_PATH . '/logout?service=' . rawurlencode( MUCASAUTH_LOGOUT_REDIRECT_URL );
+	}
+
+	return MUCASAUTH_LOGOUT_REDIRECT_URL;
 }
-add_action( 'wp_logout', 'mu_auth_logout_redirect' );
+add_filter( 'logout_redirect', 'mu_auth_logout_redirect' );
 
 /**
  * Check if the current URL is the WordPress login page.
@@ -59,14 +63,29 @@ add_action( 'wp_logout', 'mu_auth_logout_redirect' );
  * @return boolean
  */
 function mu_auth_is_wordpress_admin_login() {
-	$current_url = trim( $_SERVER['REQUEST_URI'] ?? '', '/' ); // phpcs:ignore
+	global $pagenow;
+
+	$request_uri        = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
+	$request_path       = (string) wp_parse_url( $request_uri, PHP_URL_PATH );
+	$is_login_page      = 'wp-login.php' === $pagenow || 'wp-login.php' === basename( $request_path );
 	$is_evergreen_login = array_key_exists( 'evergreen', $_GET ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 
-	return (
-		( str_contains( $current_url, 'wp-login.php' ) || $is_evergreen_login )
-		&& ! str_contains( $current_url, 'action=logout' )
-		&& ! str_contains( $current_url, 'action=postpass' )
-	);
+	if ( ! $is_login_page && ! $is_evergreen_login ) {
+		return false;
+	}
+
+	// Only skip CAS for exact logout and postpass actions; substring checks on
+	// REQUEST_URI can be bypassed with unrelated query parameters or POST action overrides.
+	$allowed_actions = array( 'logout', 'postpass' );
+	$request_action  = isset( $_REQUEST['action'] ) && is_string( $_REQUEST['action'] ) ? wp_unslash( $_REQUEST['action'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+	$get_action      = isset( $_GET['action'] ) && is_string( $_GET['action'] ) ? wp_unslash( $_GET['action'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+	$post_action     = isset( $_POST['action'] ) && is_string( $_POST['action'] ) ? wp_unslash( $_POST['action'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+
+	$is_allowed_action = in_array( $request_action, $allowed_actions, true )
+		&& ( ! isset( $_GET['action'] ) || $get_action === $request_action ) // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		&& ( ! isset( $_POST['action'] ) || $post_action === $request_action ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+
+	return ! $is_allowed_action;
 }
 
 /**
@@ -109,6 +128,147 @@ function mu_auth_get_role_for_user( $selected_user, $is_super_user ) {
 }
 
 /**
+ * Check whether a user is a multisite network super admin.
+ *
+ * On single-site installs WordPress's is_super_admin() returns true for every
+ * administrator, which would prevent removing an administrator from auth_users.
+ *
+ * @param int|false $user_id Optional user ID. Defaults to current user.
+ * @return bool
+ */
+function mu_auth_is_network_super_admin( $user_id = false ) {
+	return is_multisite() && is_super_admin( $user_id );
+}
+
+/**
+ * Determine a user's access level on the current site.
+ *
+ * @param string        $username The MU Net ID.
+ * @param WP_User|false $user     Optional WordPress user object.
+ * @return array{
+ *     allowed: bool,
+ *     is_super_user: bool,
+ *     is_network_super_admin: bool,
+ *     is_view_user: bool,
+ *     role: string,
+ * }
+ */
+function mu_auth_get_user_site_access( $username, $user = false ) {
+	$username               = trim( $username );
+	$site_access_allowed    = false;
+	$is_network_super_admin = $user instanceof WP_User && mu_auth_is_network_super_admin( $user->ID );
+
+	/**
+	 * Filters the list of MU Net IDs that bypass per-site access control checks.
+	 * Define this in a private config (e.g. wp-config.php via add_filter) rather
+	 * than in this file so NetIDs are not stored in version control.
+	 *
+	 * @param string[] $supers Array of MU Net IDs.
+	 */
+	$supers        = apply_filters( 'mu_auth_super_users', array() );
+	$is_super_user = '' !== $username && in_array( $username, $supers, true );
+
+	if ( $is_super_user || $is_network_super_admin ) {
+		$site_access_allowed = true;
+	}
+
+	$selected_user = array();
+
+	if ( '' !== $username ) {
+		foreach ( mu_auth_get_option_rows( 'auth_users', array( 'munet', 'permissions_level' ) ) as $site_user ) {
+			$munet = trim( $site_user['munet'] );
+			if ( '' !== $munet && $username === $munet ) {
+				$site_access_allowed = true;
+				$selected_user       = $site_user;
+			}
+		}
+	}
+
+	// View users of a restricted site can log in to see it, but get no role on it.
+	$is_view_user = ! $site_access_allowed
+		&& '' !== $username
+		&& 'extras' === mu_auth_get_site_visibility()
+		&& mu_auth_is_view_user( $username );
+
+	if ( $is_view_user ) {
+		$site_access_allowed = true;
+	}
+
+	$role = '';
+	if ( $site_access_allowed && ! $is_view_user && ! $is_network_super_admin ) {
+		$role = mu_auth_get_role_for_user( $selected_user, $is_super_user );
+	}
+
+	return array(
+		'allowed'                => $site_access_allowed,
+		'is_super_user'          => $is_super_user,
+		'is_network_super_admin' => $is_network_super_admin,
+		'is_view_user'           => $is_view_user,
+		'role'                   => $role,
+	);
+}
+
+/**
+ * Remove a user's role on the current site and refresh their in-memory capabilities.
+ *
+ * @param WP_User $user The WordPress user.
+ * @return void
+ */
+function mu_auth_revoke_user_site_role( $user ) {
+	if ( empty( $user->roles ) && empty( $user->caps ) ) {
+		return;
+	}
+
+	if ( is_multisite() ) {
+		remove_user_from_blog( $user->ID, get_current_blog_id() );
+		$user->for_site( get_current_blog_id() );
+	} else {
+		$user->remove_all_caps();
+	}
+}
+
+/**
+ * Sync a user's WordPress role on the current site with their configured access.
+ *
+ * Upgrades, downgrades, or revokes existing site roles so changes to auth_users
+ * take effect immediately rather than leaving stale WordPress roles behind.
+ *
+ * @param WP_User $user              The WordPress user.
+ * @param array{
+ *     allowed: bool,
+ *     is_super_user: bool,
+ *     is_network_super_admin: bool,
+ *     is_view_user: bool,
+ *     role: string,
+ * }              $access            Access array from mu_auth_get_user_site_access().
+ * @param bool    $assign_if_missing Whether to assign a role when the user has none yet.
+ * @return void
+ */
+function mu_auth_sync_user_site_role( $user, $access, $assign_if_missing = true ) {
+	if ( $access['is_network_super_admin'] ) {
+		return;
+	}
+
+	if ( ! $access['allowed'] || $access['is_view_user'] ) {
+		mu_auth_revoke_user_site_role( $user );
+		return;
+	}
+
+	if ( empty( $user->roles ) && ! $assign_if_missing ) {
+		return;
+	}
+
+	if ( array_values( $user->roles ) !== array( $access['role'] ) ) {
+		if ( is_multisite() ) {
+			add_user_to_blog( get_current_blog_id(), $user->ID, $access['role'] );
+			$user->for_site( get_current_blog_id() );
+		} else {
+			$user->set_role( $access['role'] );
+		}
+	}
+}
+
+/**
  * Login the user via CAS.
  *
  * @return void
@@ -118,64 +278,30 @@ function mu_auth_login_user() {
 	$auth_data = mu_auth_authenticate();
 
 	// Get username/MUNet to use below.
-	$user = mu_auth_get_user_by_username( $auth_data['user'] );
+	$user   = mu_auth_get_user_by_username( $auth_data['user'] );
+	$access = mu_auth_get_user_site_access( $auth_data['user'], $user );
 
-	// By default site access is not allowed.
-	$site_access_allowed = false;
-
-	/**
-	 * Filters the list of MU Net IDs that bypass per-site access control checks.
-	 * Define this in a private config (e.g. wp-config.php via add_filter) rather
-	 * than in this file so NetIDs are not stored in version control.
-	 *
-	 * @param string[] $supers Array of MU Net IDs.
-	 */
-	$supers = apply_filters( 'mu_auth_super_users', array() );
-
-	$is_super_user = in_array( $auth_data['user'], $supers, true );
-
-	// Allow users in $supers array to access site.
-	if ( $is_super_user ) {
-		$site_access_allowed = true;
-	}
-
-	// Allow WordPress super admins to access all sites.
-	if ( $user && is_super_admin( $user->ID ) ) {
-		$site_access_allowed = true;
-	}
-
-	$selected_user = array();
-
-	// Check if user is in the auth_users option.
-	foreach ( mu_auth_get_option_rows( 'auth_users', array( 'munet', 'permissions_level' ) ) as $site_user ) {
-		if ( $auth_data['user'] == trim( $site_user['munet'] ) ) { // phpcs:ignore
-			$site_access_allowed = true;
-			$selected_user = $site_user; // phpcs:ignore
+	if ( ! $access['allowed'] ) {
+		if ( $user instanceof WP_User ) {
+			mu_auth_revoke_user_site_role( $user );
 		}
-	}
 
-	// View users of a restricted site can log in to see it, but get no role on it.
-	$is_view_user = ! $site_access_allowed
-		&& 'extras' === mu_auth_get_site_visibility()
-		&& mu_auth_is_view_user( $auth_data['user'] );
-
-	if ( $is_view_user ) {
-		$site_access_allowed = true;
-	}
-
-	if ( ! $site_access_allowed ) {
 		mu_auth_deny_access( $auth_data['user'], 'not_authorized' );
 	}
 
 	// If no WordPress user is found, create a new WordPress user.
 	if ( ! $user ) {
-		$role = $is_view_user ? '' : mu_auth_get_role_for_user( $selected_user, $is_super_user );
+		$attributes = $auth_data['attributes'];
+		$first_name = isset( $attributes[ MUCASAUTH_CAS_ATTRIBUTE_FIRSTNAME ] ) && is_scalar( $attributes[ MUCASAUTH_CAS_ATTRIBUTE_FIRSTNAME ] ) ? (string) $attributes[ MUCASAUTH_CAS_ATTRIBUTE_FIRSTNAME ] : '';
+		$last_name  = isset( $attributes[ MUCASAUTH_CAS_ATTRIBUTE_LASTNAME ] ) && is_scalar( $attributes[ MUCASAUTH_CAS_ATTRIBUTE_LASTNAME ] ) ? (string) $attributes[ MUCASAUTH_CAS_ATTRIBUTE_LASTNAME ] : '';
+		$email      = isset( $attributes[ MUCASAUTH_CAS_ATTRIBUTE_EMAIL ] ) && is_scalar( $attributes[ MUCASAUTH_CAS_ATTRIBUTE_EMAIL ] ) ? (string) $attributes[ MUCASAUTH_CAS_ATTRIBUTE_EMAIL ] : '';
+
 		$user = mu_auth_create_user(
 			$auth_data['user'],
-			$auth_data['attributes'][ MUCASAUTH_CAS_ATTRIBUTE_FIRSTNAME ],
-			$auth_data['attributes'][ MUCASAUTH_CAS_ATTRIBUTE_LASTNAME ],
-			$auth_data['attributes'][ MUCASAUTH_CAS_ATTRIBUTE_EMAIL ],
-			$role,
+			$first_name,
+			$last_name,
+			$email,
+			$access['role'],
 		);
 
 		// Check for valid created WordPress user.
@@ -184,41 +310,33 @@ function mu_auth_login_user() {
 		}
 	}
 
-	// Give the user a role on this blog/site if needed. Checks roles rather than
-	// membership so a former view user, who has no role here, gets one too.
-	if ( ! $is_view_user && empty( $user->roles ) && ! is_super_admin( $user->ID ) ) {
-		$role = mu_auth_get_role_for_user( $selected_user, $is_super_user );
-		if ( is_multisite() ) {
-			add_user_to_blog( get_current_blog_id(), $user->ID, $role );
-		} else {
-			$user->set_role( $role );
-		}
-	}
+	// Sync the user's site role (assigns, upgrades, downgrades, or revokes for view users).
+	mu_auth_sync_user_site_role( $user, $access, true );
 
 	// Return to the page that sent the user to log in, such as a restricted page.
 	$redirect_to = isset( $_GET['redirect_to'] ) ? wp_validate_redirect( sanitize_url( wp_unslash( $_GET['redirect_to'] ) ), '' ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 
-	// Login WordPress user if needed.
-	if ( ! is_user_logged_in() ) {
-		// Log WordPress user in.
+	// Login WordPress user if needed (or switch session when CAS signed in a different user).
+	if ( ! is_user_logged_in() || get_current_user_id() !== $user->ID ) {
 		wp_clear_auth_cookie();
 		wp_set_current_user( $user->ID );
 		wp_set_auth_cookie( $user->ID );
 
-		// Redirect to dashboard for blog/site, or the front end for view users.
-		if ( ! $redirect_to ) {
-			$redirect_to = $is_view_user ? home_url( '/' ) : get_dashboard_url();
-		}
-
-		wp_safe_redirect( $redirect_to );
-		exit;
+		/** This action is documented in wp-includes/user.php */
+		do_action( 'wp_login', $user->user_login, $user );
 	}
 
-	// A logged-in user who was just added to this site goes back to the page they asked for.
-	if ( $redirect_to ) {
-		wp_safe_redirect( $redirect_to );
-		exit;
+	// Redirect to dashboard for blog/site, or the front end for view users.
+	if ( ! $redirect_to ) {
+		$default_redirect = $access['is_view_user'] ? home_url( '/' ) : get_dashboard_url();
+
+		/** This filter is documented in wp-login.php */
+		$filtered_redirect = apply_filters( 'login_redirect', $default_redirect, '', $user );
+		$redirect_to       = wp_validate_redirect( $filtered_redirect, $default_redirect );
 	}
+
+	wp_safe_redirect( $redirect_to );
+	exit;
 }
 
 /**
@@ -308,7 +426,7 @@ function mu_auth_get_user_by_username( $username ) {
 /**
  * Authenticate the user via CAS.
  *
- * @return array
+ * @return array{user: string, attributes: array<string, mixed>}
  */
 function mu_auth_authenticate() {
 	if ( ! mu_auth_is_ticket_present() ) {
@@ -327,15 +445,22 @@ function mu_auth_authenticate() {
 
 	$cas_response = (object) mu_auth_validate_cas_ticket( MUCASAUTH_CAS_HOST, MUCASAUTH_CAS_PATH, $ticket );
 
-	if ( ! isset( $cas_response->authenticationSuccess ) ) { // phpcs:ignore
+	if (
+		! isset( $cas_response->authenticationSuccess->user ) // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
+		|| ! is_string( $cas_response->authenticationSuccess->user ) // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
+		|| '' === trim( $cas_response->authenticationSuccess->user ) // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
+	) {
 		$login_url = mu_auth_get_login_url( MUCASAUTH_CAS_HOST, MUCASAUTH_CAS_PATH );
 		wp_safe_redirect( $login_url );
 		exit;
 	}
 
+	$raw_attributes = $cas_response->authenticationSuccess->attributes ?? array(); // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
+	$attributes     = json_decode( (string) wp_json_encode( $raw_attributes ), true );
+
 	return array(
-		'user'       => $cas_response->authenticationSuccess->user, // phpcs:ignore
-		'attributes' => json_decode( wp_json_encode( $cas_response->authenticationSuccess->attributes ), true ), // phpcs:ignore
+		'user'       => trim( $cas_response->authenticationSuccess->user ), // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
+		'attributes' => is_array( $attributes ) ? $attributes : array(),
 	);
 }
 
@@ -385,32 +510,74 @@ function mu_auth_validate_cas_ticket( $cas_host, $cas_path, $ticket ) {
  */
 function mu_auth_get_validation_url( $cas_host, $cas_path, $ticket ) {
 	$service_url = mu_auth_get_service_url_without_ticket();
-	return trim( $cas_host, '/' ) . $cas_path . '/p3/serviceValidate?service=' . $service_url . '&ticket=' . $ticket;
+	return trim( $cas_host, '/' ) . $cas_path . '/p3/serviceValidate?service=' . $service_url . '&ticket=' . rawurlencode( $ticket );
 }
 
 /**
  * Get the ticket from the query string.
  *
- * @return string|boolean
+ * @return string|false
  */
 function mu_auth_get_ticket() {
-	parse_str( $_SERVER['QUERY_STRING'] ?? '', $query_string_parts ); // phpcs:ignore
+	$raw_query = isset( $_SERVER['QUERY_STRING'] ) && is_string( $_SERVER['QUERY_STRING'] ) ? wp_unslash( $_SERVER['QUERY_STRING'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+	parse_str( $raw_query, $query_string_parts );
 
-	if ( ! isset( $query_string_parts['ticket'] ) ) {
+	if ( ! isset( $query_string_parts['ticket'] ) || ! is_string( $query_string_parts['ticket'] ) ) {
 		return false;
 	}
 
-	return $query_string_parts['ticket'];
+	$ticket = trim( $query_string_parts['ticket'] );
+
+	if ( '' === $ticket || ! preg_match( '/^[A-Za-z0-9._-]+$/', $ticket ) ) {
+		return false;
+	}
+
+	return $ticket;
 }
 
 /**
- * Check if the ticket is present in the query string.
+ * Check if a valid ticket parameter is present in the query string.
  *
  * @return boolean
  */
 function mu_auth_is_ticket_present() {
-	$service_url = mu_auth_get_service_url();
-	return str_contains( urldecode( $service_url ), 'ticket=' );
+	return false !== mu_auth_get_ticket();
+}
+
+/**
+ * Build the current request URL using the canonical WordPress site origin.
+ *
+ * Uses home_url()'s scheme, host, and port instead of $_SERVER['HTTP_HOST'] or
+ * proxy headers so untrusted Host headers cannot poison CAS service or login
+ * redirect URLs, and rebuilds query parameters without double urldecode().
+ *
+ * @param bool $strip_ticket Whether to remove the CAS ticket query parameter.
+ * @return string
+ */
+function mu_auth_get_current_url( $strip_ticket = false ) {
+	$home_parts = wp_parse_url( home_url() );
+	$scheme     = is_array( $home_parts ) && ! empty( $home_parts['scheme'] ) ? $home_parts['scheme'] : ( is_ssl() ? 'https' : 'http' );
+	$host       = is_array( $home_parts ) && ! empty( $home_parts['host'] ) ? $home_parts['host'] : '';
+	$port       = is_array( $home_parts ) && ! empty( $home_parts['port'] ) ? ':' . $home_parts['port'] : '';
+
+	$request_uri   = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : '/'; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+	$request_parts = wp_parse_url( 'http://placeholder.invalid/' . ltrim( $request_uri, '/' ) );
+	$path          = is_array( $request_parts ) && ! empty( $request_parts['path'] ) ? '/' . ltrim( $request_parts['path'], '/' ) : '/';
+	$query_string  = '';
+
+	if ( is_array( $request_parts ) && ! empty( $request_parts['query'] ) ) {
+		parse_str( $request_parts['query'], $query_params );
+
+		if ( $strip_ticket ) {
+			unset( $query_params['ticket'] );
+		}
+
+		if ( ! empty( $query_params ) ) {
+			$query_string = '?' . http_build_query( $query_params, '', '&', PHP_QUERY_RFC3986 );
+		}
+	}
+
+	return $scheme . '://' . $host . $port . $path . $query_string;
 }
 
 /**
@@ -419,19 +586,7 @@ function mu_auth_is_ticket_present() {
  * @return string
  */
 function mu_auth_get_service_url() {
-	$scheme = 'http';
-
-	if (
-		( isset( $_SERVER['HTTPS'] ) && 'off' !== strtolower( wp_unslash( $_SERVER['HTTPS'] ) ) ) || // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-		( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) && 'https' === strtolower( wp_unslash( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) ) ) || // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-		( isset( $_SERVER['HTTP_USER_AGENT_HTTPS'] ) && 'ON' === $_SERVER['HTTP_USER_AGENT_HTTPS'] ) // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-	) {
-		$scheme = 'https';
-	}
-
-	$current_url = $scheme . '://' . trim( $_SERVER['HTTP_HOST'] ?? '', '/' ) . '/' . ltrim( $_SERVER['REQUEST_URI'] ?? '', '/' ); // phpcs:ignore
-
-	return rawurlencode( urldecode( $current_url ) );
+	return rawurlencode( mu_auth_get_current_url( false ) );
 }
 
 /**
@@ -452,22 +607,25 @@ function mu_auth_get_login_url( $cas_host, $cas_path ) {
  * @return string
  */
 function mu_auth_get_service_url_without_ticket() {
-	$service_url = mu_auth_get_service_url();
-	$service_url = urldecode( $service_url );
+	return rawurlencode( mu_auth_get_current_url( true ) );
+}
 
-	$service_url_parts = wp_parse_url( $service_url );
-	parse_str( $service_url_parts['query'] ?? '', $query_string_parts );
-
-	$query_string = '?';
-	foreach ( $query_string_parts as $key => $value ) {
-		if ( 'ticket' !== $key ) {
-			$query_string .= $key . '=' . $value . '&';
-		}
+/**
+ * Disable local password authentication and password resets when CAS is active.
+ *
+ * Runs on every non-VIP-Support request so password logins cannot bypass CAS
+ * through wp-login.php query tricks or xmlrpc.php.
+ *
+ * @return void
+ */
+function mu_auth_disable_password_auth() {
+	if ( ( defined( 'WP_CLI' ) && WP_CLI ) || wp_doing_cron() || mu_auth_is_vip_support_request() ) {
+		return;
 	}
 
-	$query_string = rtrim( $query_string, '&' );
-
-	return rawurlencode( $service_url_parts['scheme'] . '://' . $service_url_parts['host'] . $service_url_parts['path'] . $query_string );
+	remove_filter( 'authenticate', 'wp_authenticate_username_password', 20 );
+	remove_filter( 'authenticate', 'wp_authenticate_email_password', 20 );
+	add_filter( 'allow_password_reset', '__return_false' );
 }
 
 /**
@@ -476,20 +634,37 @@ function mu_auth_get_service_url_without_ticket() {
  * @return void
  */
 function mu_auth_check_login() {
+	if ( ( defined( 'WP_CLI' ) && WP_CLI ) || wp_doing_cron() ) {
+		return;
+	}
+
 	// Let VIP Support through to the standard WordPress login.
 	if ( mu_auth_is_vip_support_request() ) {
 		return;
 	}
 
-	if ( is_admin() && is_user_logged_in() && ( is_user_member_of_blog( get_current_user_id(), get_current_blog_id() ) || is_super_admin() ) ) {
-		return;
+	if ( is_user_logged_in() ) {
+		$current_user = wp_get_current_user();
+		$access       = mu_auth_get_user_site_access( $current_user->user_login, $current_user );
+
+		// Sync or revoke stale roles on every request; only assign a missing role on wp-admin.
+		mu_auth_sync_user_site_role( $current_user, $access, is_admin() );
+
+		if ( is_admin() ) {
+			if ( $access['allowed'] && ! $access['is_view_user'] ) {
+				return;
+			}
+
+			if ( ! wp_doing_ajax() ) {
+				mu_auth_deny_access( $current_user->user_login, 'not_authorized' );
+			}
+
+			return;
+		}
 	}
 
-	// Check for WordPress login page or authenticated user without a blog role.
-	if ( mu_auth_is_wordpress_admin_login() || is_admin() && is_user_logged_in() && ! is_user_member_of_blog( get_current_user_id(), get_current_blog_id() ) ) { // phpcs:ignore
-		// Remove existing authentication hook.
-		remove_filter( 'authenticate', 'wp_authenticate_username_password', 20 );
-
+	// Check for WordPress login page.
+	if ( mu_auth_is_wordpress_admin_login() ) {
 		// Log User In.
 		mu_auth_login_user();
 	}
@@ -545,7 +720,7 @@ function mu_auth_is_vip_support_request() {
 function mu_auth_is_enabled() {
 	$enabled = mu_auth_is_vip_hosted()
 		|| isset( $_ENV['PANTHEON_ENVIRONMENT'] )
-		|| getenv( 'MU_AUTH_ENABLE' );
+		|| filter_var( getenv( 'MU_AUTH_ENABLE' ), FILTER_VALIDATE_BOOLEAN );
 
 	/**
 	 * Filters whether CAS authentication is active.
@@ -562,12 +737,23 @@ add_action(
 	'plugins_loaded',
 	function () {
 		if ( mu_auth_is_enabled() ) {
+			add_action( 'init', 'mu_auth_disable_password_auth', 1 );
 			add_action( 'init', 'mu_auth_check_login' );
 
 			// CAS already enforces MFA, so VIP's forced two-factor would only strip
-			// capabilities from CAS users. Return true from this filter to keep it.
+			// capabilities from CAS users. Keep VIP's policy for VIP Support bypasses,
+			// and return true from this filter to keep it for everyone.
 			if ( ! apply_filters( 'mu_auth_vip_two_factor_forced', false ) ) {
-				add_filter( 'wpcom_vip_is_two_factor_forced', '__return_false' );
+				add_filter(
+					'wpcom_vip_is_two_factor_forced',
+					function ( $forced ) {
+						if ( mu_auth_is_vip_support_request() ) {
+							return $forced;
+						}
+
+						return false;
+					}
+				);
 			}
 		}
 	}
@@ -661,6 +847,11 @@ function mu_auth_user_can_view_site( $user ) {
 		return false;
 	}
 
+	if ( mu_auth_is_enabled() && ! mu_auth_is_vip_support_request() ) {
+		$access = mu_auth_get_user_site_access( $user->user_login, $user );
+		return $access['allowed'];
+	}
+
 	if ( is_super_admin( $user->ID ) || ! empty( $user->roles ) ) {
 		return true;
 	}
@@ -700,7 +891,7 @@ function mu_auth_restrict_site_access( $wp ) {
 		return;
 	}
 
-	$current_url = set_url_scheme( 'http://' . sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) . sanitize_url( wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' ) ) ); // phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.UserControlledHeaders
+	$current_url = mu_auth_get_current_url( false );
 
 	// VIP caches 302s for a minute whatever the headers say; this keeps other
 	// caches and browsers from storing the redirect.
@@ -731,6 +922,83 @@ function mu_auth_restrict_rest_access( $result ) {
 	);
 }
 add_filter( 'rest_authentication_errors', 'mu_auth_restrict_rest_access', 99 );
+
+/**
+ * Reject admin-ajax.php requests from users who cannot see a restricted site.
+ *
+ * @return void
+ */
+function mu_auth_restrict_ajax_access() {
+	if ( ! wp_doing_ajax() || 'public' === mu_auth_get_site_visibility() || mu_auth_user_can_view_site( wp_get_current_user() ) ) {
+		return;
+	}
+
+	$action = isset( $_REQUEST['action'] ) && is_string( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+
+	/**
+	 * Filters whether an admin-ajax.php action skips the site restriction.
+	 *
+	 * @param bool   $allowed Whether to allow the AJAX action through.
+	 * @param string $action  The requested AJAX action name.
+	 */
+	if ( apply_filters( 'mu_auth_restricted_ajax_allowed', false, $action ) ) {
+		return;
+	}
+
+	wp_send_json_error(
+		array( 'message' => __( 'This site is restricted to signed-in users.', 'mu-auth' ) ),
+		401
+	);
+}
+add_action( 'admin_init', 'mu_auth_restrict_ajax_access', 1 );
+
+/**
+ * Disable XML-RPC methods on restricted sites for users who cannot view the site.
+ *
+ * @param array<string, string> $methods Registered XML-RPC methods.
+ * @return array<string, string>
+ */
+function mu_auth_restrict_xmlrpc_methods( $methods ) {
+	if ( 'public' === mu_auth_get_site_visibility() || mu_auth_user_can_view_site( wp_get_current_user() ) ) {
+		return $methods;
+	}
+
+	return array();
+}
+add_filter( 'xmlrpc_methods', 'mu_auth_restrict_xmlrpc_methods', 99 );
+
+/**
+ * Disable authenticated XML-RPC on restricted sites for users who cannot view the site.
+ *
+ * @param bool $enabled Whether XML-RPC is enabled.
+ * @return bool
+ */
+function mu_auth_restrict_xmlrpc_enabled( $enabled ) {
+	if ( ! $enabled || 'public' === mu_auth_get_site_visibility() || mu_auth_user_can_view_site( wp_get_current_user() ) ) {
+		return $enabled;
+	}
+
+	return false;
+}
+add_filter( 'xmlrpc_enabled', 'mu_auth_restrict_xmlrpc_enabled', 99 );
+
+/**
+ * Block direct comment submissions on restricted sites from users who cannot view the site.
+ *
+ * @return void
+ */
+function mu_auth_restrict_comment_access() {
+	if ( 'public' === mu_auth_get_site_visibility() || mu_auth_user_can_view_site( wp_get_current_user() ) ) {
+		return;
+	}
+
+	wp_die(
+		esc_html__( 'This site is restricted to signed-in users.', 'mu-auth' ),
+		esc_html__( 'Access denied', 'mu-auth' ),
+		array( 'response' => 403 )
+	);
+}
+add_action( 'pre_comment_on_post', 'mu_auth_restrict_comment_access', 1 );
 
 /**
  * Purge this site's VIP page cache when its Site Visibility changes.
@@ -844,6 +1112,31 @@ function mu_auth_add_role_caps( $role_name, $capabilities ) {
 	// Keep the plugin functional outside WordPress VIP environments.
 	foreach ( $capabilities as $capability ) {
 		$role->add_cap( $capability ); // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.custom_role_add_cap
+	}
+}
+
+/**
+ * Remove capabilities from a role using the WordPress VIP helper when available.
+ *
+ * @param string   $role_name    The role name.
+ * @param string[] $capabilities The capabilities to revoke.
+ * @return void
+ */
+function mu_auth_remove_role_caps( $role_name, $capabilities ) {
+	if ( function_exists( 'wpcom_vip_remove_role_caps' ) ) {
+		wpcom_vip_remove_role_caps( $role_name, $capabilities );
+		return;
+	}
+
+	$role = get_role( $role_name );
+
+	if ( ! $role ) {
+		return;
+	}
+
+	// Keep the plugin functional outside WordPress VIP environments.
+	foreach ( $capabilities as $capability ) {
+		$role->remove_cap( $capability ); // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.custom_role_remove_cap
 	}
 }
 
@@ -1026,7 +1319,7 @@ function mu_auth_restrict_admin_access_for_gravity_forms_viewer() {
 			'gf_export',
 		);
 
-		if ( ! empty( $page ) && ! in_array( $page, $allowed_gf_pages, true ) ) {
+		if ( ! in_array( $page, $allowed_gf_pages, true ) ) {
 			wp_safe_redirect( admin_url( 'admin.php?page=gf_entries' ) );
 			exit;
 		}
@@ -1126,50 +1419,88 @@ function mu_auth_create_profiles_manager_role() {
 }
 
 /**
- * Grant employee and department capabilities to standard roles.
- * This allows Administrators, Editors, etc. to manage profiles alongside their other duties.
+ * Grant employee and department capabilities to standard roles according to each
+ * role's WordPress privilege level, and revoke over-privileged caps previously
+ * granted to authors and contributors.
  *
  * @return void
  */
 function mu_auth_grant_employee_caps_to_standard_roles() {
-	$roles_to_update = array( 'administrator', 'editor', 'author', 'contributor' );
+	$full_caps = array(
+		// Employee post type capabilities.
+		'edit_employee',
+		'edit_employees',
+		'edit_others_employees',
+		'publish_employees',
+		'read_employee',
+		'read_private_employees',
+		'delete_employee',
+		'delete_employees',
+		'delete_others_employees',
+		'delete_private_employees',
+		'delete_published_employees',
+		'edit_published_employees',
 
-	foreach ( $roles_to_update as $role_name ) {
+		// Department taxonomy capabilities.
+		'manage_department',
+		'edit_department',
+		'delete_department',
+		'assign_department',
+	);
+
+	$role_caps_map = array(
+		'administrator' => $full_caps,
+		'editor'        => $full_caps,
+		'author'        => array(
+			'edit_employee',
+			'edit_employees',
+			'publish_employees',
+			'read_employee',
+			'delete_employee',
+			'delete_employees',
+			'delete_published_employees',
+			'edit_published_employees',
+			'assign_department',
+		),
+		'contributor'   => array(
+			'edit_employee',
+			'edit_employees',
+			'read_employee',
+			'delete_employee',
+			'delete_employees',
+			'assign_department',
+		),
+	);
+
+	foreach ( $role_caps_map as $role_name => $allowed_caps ) {
 		$role = get_role( $role_name );
 
 		if ( ! $role ) {
 			continue;
 		}
 
-		// Check if capabilities are already granted (to avoid running this repeatedly).
-		if ( $role->has_cap( 'edit_employees' ) ) {
-			continue;
+		$missing_caps = array();
+		foreach ( $allowed_caps as $cap ) {
+			if ( ! $role->has_cap( $cap ) ) {
+				$missing_caps[] = $cap;
+			}
 		}
 
-		mu_auth_add_role_caps(
-			$role_name,
-			array(
-				// Employee post type capabilities.
-				'edit_employee',
-				'edit_employees',
-				'edit_others_employees',
-				'publish_employees',
-				'read_employee',
-				'read_private_employees',
-				'delete_employee',
-				'delete_employees',
-				'delete_others_employees',
-				'delete_private_employees',
-				'delete_published_employees',
-				'edit_published_employees',
+		if ( ! empty( $missing_caps ) ) {
+			mu_auth_add_role_caps( $role_name, $missing_caps );
+		}
 
-				// Department taxonomy capabilities.
-				'manage_department',
-				'edit_department',
-				'delete_department',
-				'assign_department',
-			)
-		);
+		$disallowed_caps = array_diff( $full_caps, $allowed_caps );
+		$excess_caps     = array();
+		foreach ( $disallowed_caps as $cap ) {
+			if ( $role->has_cap( $cap ) ) {
+				$excess_caps[] = $cap;
+			}
+		}
+
+		if ( ! empty( $excess_caps ) ) {
+			mu_auth_remove_role_caps( $role_name, $excess_caps );
+		}
 	}
 }
 
@@ -1303,6 +1634,58 @@ function mu_auth_redirect_profiles_manager_after_login( $redirect_to, $request, 
 }
 
 /**
+ * Validate that a post or taxonomy admin request targets only employee posts or
+ * department terms, checking both GET and POST parameters to prevent precedence
+ * mismatches with WordPress's form handlers.
+ *
+ * @param string $pagenow Current admin page filename.
+ * @param string $typenow Current post type global.
+ * @return bool
+ */
+function mu_auth_is_allowed_employee_admin_request( $pagenow, $typenow ) {
+	if ( in_array( $pagenow, array( 'post.php', 'post-new.php', 'edit.php' ), true ) ) {
+		if ( 'post-new.php' === $pagenow || 'edit.php' === $pagenow ) {
+			$post_type = isset( $_GET['post_type'] ) && is_string( $_GET['post_type'] ) ? sanitize_text_field( wp_unslash( $_GET['post_type'] ) ) : 'post'; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			return 'employee' === $post_type;
+		}
+
+		$post_ids = array();
+		if ( isset( $_POST['post_ID'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			$post_ids[] = intval( $_POST['post_ID'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		}
+		if ( isset( $_GET['post'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			$post_ids[] = intval( $_GET['post'] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		}
+
+		if ( ! empty( $post_ids ) ) {
+			foreach ( $post_ids as $post_id ) {
+				if ( 'employee' !== get_post_type( $post_id ) ) {
+					return false;
+				}
+			}
+
+			return true;
+		}
+
+		return 'employee' === $typenow;
+	}
+
+	if ( in_array( $pagenow, array( 'edit-tags.php', 'term.php' ), true ) ) {
+		$get_taxonomy  = isset( $_GET['taxonomy'] ) && is_string( $_GET['taxonomy'] ) ? sanitize_text_field( wp_unslash( $_GET['taxonomy'] ) ) : null; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$post_taxonomy = isset( $_POST['taxonomy'] ) && is_string( $_POST['taxonomy'] ) ? sanitize_text_field( wp_unslash( $_POST['taxonomy'] ) ) : null; // phpcs:ignore WordPress.Security.NonceVerification.Missing
+
+		if ( null === $get_taxonomy && null === $post_taxonomy ) {
+			return false;
+		}
+
+		return ( null === $get_taxonomy || 'department' === $get_taxonomy )
+			&& ( null === $post_taxonomy || 'department' === $post_taxonomy );
+	}
+
+	return true;
+}
+
+/**
  * Prevent access to other admin pages for Profiles Manager role.
  *
  * @return void
@@ -1337,39 +1720,9 @@ function mu_auth_restrict_admin_access_for_profiles_manager() {
 		exit;
 	}
 
-	// If editing posts, make sure it's the employee post type.
-	if ( in_array( $pagenow, array( 'post.php', 'post-new.php', 'edit.php' ), true ) ) {
-		$post_type = '';
-
-		if ( 'post-new.php' === $pagenow || 'edit.php' === $pagenow ) {
-			$post_type = isset( $_GET['post_type'] ) ? sanitize_text_field( wp_unslash( $_GET['post_type'] ) ) : 'post'; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		} elseif ( 'post.php' === $pagenow ) {
-			// Check GET parameter first (for viewing/editing).
-			if ( isset( $_GET['post'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-				$post_id   = intval( $_GET['post'] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-				$post_type = get_post_type( $post_id );
-			} elseif ( isset( $_POST['post_ID'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
-				$post_id   = intval( $_POST['post_ID'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
-				$post_type = get_post_type( $post_id );
-			} elseif ( ! empty( $typenow ) ) {
-				$post_type = $typenow;
-			}
-		}
-
-		if ( 'employee' !== $post_type ) {
-			wp_safe_redirect( admin_url( 'edit.php?post_type=employee' ) );
-			exit;
-		}
-	}
-
-	// If editing taxonomies, make sure it's the department taxonomy.
-	if ( in_array( $pagenow, array( 'edit-tags.php', 'term.php' ), true ) ) {
-		$taxonomy = isset( $_GET['taxonomy'] ) ? sanitize_text_field( wp_unslash( $_GET['taxonomy'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-
-		if ( 'department' !== $taxonomy ) {
-			wp_safe_redirect( admin_url( 'edit.php?post_type=employee' ) );
-			exit;
-		}
+	if ( ! mu_auth_is_allowed_employee_admin_request( (string) $pagenow, (string) $typenow ) ) {
+		wp_safe_redirect( admin_url( 'edit.php?post_type=employee' ) );
+		exit;
 	}
 }
 
@@ -1632,44 +1985,15 @@ function mu_auth_restrict_admin_access_for_forms_profiles_manager() {
 			'gf_export',
 		);
 
-		if ( ! empty( $page ) && ! in_array( $page, $allowed_gf_pages, true ) ) {
+		if ( ! in_array( $page, $allowed_gf_pages, true ) ) {
 			wp_safe_redirect( admin_url( 'edit.php?post_type=employee' ) );
 			exit;
 		}
 	}
 
-	// Restrict post editing to employee post type.
-	if ( in_array( $pagenow, array( 'post.php', 'post-new.php', 'edit.php' ), true ) ) {
-		$post_type = '';
-
-		if ( 'post-new.php' === $pagenow || 'edit.php' === $pagenow ) {
-			$post_type = isset( $_GET['post_type'] ) ? sanitize_text_field( wp_unslash( $_GET['post_type'] ) ) : 'post'; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-		} elseif ( 'post.php' === $pagenow ) {
-			if ( isset( $_GET['post'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-				$post_id   = intval( $_GET['post'] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-				$post_type = get_post_type( $post_id );
-			} elseif ( isset( $_POST['post_ID'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
-				$post_id   = intval( $_POST['post_ID'] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
-				$post_type = get_post_type( $post_id );
-			} elseif ( ! empty( $typenow ) ) {
-				$post_type = $typenow;
-			}
-		}
-
-		if ( 'employee' !== $post_type ) {
-			wp_safe_redirect( admin_url( 'edit.php?post_type=employee' ) );
-			exit;
-		}
-	}
-
-	// Restrict taxonomy editing to department taxonomy.
-	if ( in_array( $pagenow, array( 'edit-tags.php', 'term.php' ), true ) ) {
-		$taxonomy = isset( $_GET['taxonomy'] ) ? sanitize_text_field( wp_unslash( $_GET['taxonomy'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
-
-		if ( 'department' !== $taxonomy ) {
-			wp_safe_redirect( admin_url( 'edit.php?post_type=employee' ) );
-			exit;
-		}
+	if ( ! mu_auth_is_allowed_employee_admin_request( (string) $pagenow, (string) $typenow ) ) {
+		wp_safe_redirect( admin_url( 'edit.php?post_type=employee' ) );
+		exit;
 	}
 }
 

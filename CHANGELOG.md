@@ -4,6 +4,26 @@
 
 ---
 
+## [1.2.3] - 2026-12-22
+
+### Security
+
+- **Closed CAS and VIP 2FA login bypass.** Login detection now checks the resolved `wp-login.php` path and exact `action` parameter instead of `REQUEST_URI` substrings, disables username/email password authentication and password resets across non-VIP-Support requests, and preserves VIP's two-factor policy for VIP Support bypasses.
+- **Removed fail-open ACF check.** Deleted the top-level `class_exists( 'ACF' )` early return so CAS enforcement, site restrictions, and custom-role hooks stay active when ACF Pro is missing, deactivated, or loads late.
+- **Enforced access revocation and role downgrades.** Scoped `is_super_admin()` bypasses to multisite networks, switched `auth_users` NetID matching to strict comparison, synced or revoked WordPress site roles immediately on `init` and CAS login, switched active WordPress sessions when CAS signs in a different user, and validated restricted-site access directly against `auth_users` and `view_users`.
+- **Hardened CAS ticket and service URL handling.** Validated and URL-encoded CAS tickets, built canonical service and login redirect URLs from `home_url()` instead of `HTTP_HOST`, and removed double `urldecode()`.
+- **Extended restricted site access.** Restricted `admin-ajax.php` (with a `mu_auth_restricted_ajax_allowed` filter), `xmlrpc.php`, and direct comment submissions on non-public sites.
+- **Scoped standard-role employee capabilities.** Restricted `author` and `contributor` employee/department capabilities to ownership-appropriate permissions and revoked previously over-granted capabilities.
+- **Hardened custom-role admin checks.** Validated both `GET` and `POST` post ID and taxonomy parameters for `profiles_manager` and `forms_profiles_manager`, and rejected empty `admin.php` `page` requests for `gravity_forms_viewer` and `forms_profiles_manager`.
+
+### Changed
+
+- WordPress logout now routes active CAS users through CAS `/logout` via the `logout_redirect` filter instead of exiting inside `wp_logout`.
+- CAS login now fires `wp_login` for audit logging and applies `login_redirect` when no explicit `redirect_to` URL is given.
+- `MU_AUTH_ENABLE` is now parsed with `FILTER_VALIDATE_BOOLEAN` so `MU_AUTH_ENABLE=false` disables CAS as expected.
+
+---
+
 ## [1.2.2] - 2026-12-10
 
 ### Changed
